@@ -183,8 +183,9 @@ export class FileBucket {
 			etag: `${Date.now().toString(16)}-${size.toString(16)}`,
 		};
 		if (staged) await rename(staged, path);
-		else await writeFile(path, buffer!);
-		await writeFile(`${path}.meta.json`, JSON.stringify(meta));
+		// Flushed, because incoming mail is acknowledged to its sender as soon as this returns.
+		else await writeFile(path, buffer!, { flush: true });
+		await writeFile(`${path}.meta.json`, JSON.stringify(meta), { flush: true });
 		return new FileObject(key, path, meta);
 	}
 
