@@ -3,6 +3,7 @@ import { SMTPServer } from "smtp-server";
 import type { SMTPServerSession } from "smtp-server";
 import { intakeIncomingMail } from "@/lib/email/incoming-service";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
+import type { MailMemoryHold } from "@/lib/email/mail-memory-types";
 import { findRecipientRefusal } from "@/lib/email/recipient-check";
 import { recordRuleMatch } from "@/lib/email/routing";
 import { isPublicIpv4 } from "@/lib/spam/domain-utils";
@@ -34,6 +35,7 @@ export function startSmtpListener(
 	const connectionsByIp = new Map<string, number>();
 	// Only sessions that were admitted are counted, so rejected ones cannot decrement on close.
 	const admittedSessions = new Set<string>();
+	const arriving = new Map<string, MailMemoryHold>();
 	const server = new SMTPServer({
 		maxClients: MAX_CLIENTS,
 		socketTimeout: SOCKET_TIMEOUT_MS,
@@ -50,6 +52,9 @@ export function startSmtpListener(
 			callback();
 		},
 		onClose(session) {
+			// A connection that breaks off in the middle of a message never ends its data stream.
+			arriving.get(session.id)?.release();
+			arriving.delete(session.id);
 			if (!admittedSessions.delete(session.id)) return;
 			const ip = session.remoteAddress;
 			const count = (connectionsByIp.get(ip) ?? 1) - 1;
@@ -77,71 +82,39 @@ export function startSmtpListener(
 		size: options.maxSize,
 		banner: "Mailflare",
 		onData(stream, session: SMTPServerSession, callback) {
-			const chunks: Buffer[] = [];
+			const memory = env.MAIL_MEMORY?.hold();
+			let chunks: Buffer[] = [];
 			let received = 0;
+			let noRoom = false;
 			stream.on("data", (chunk: Buffer) => {
-				// Stop buffering once over the limit; the 552 is sent when the stream ends.
 				received += chunk.length;
-				if (received <= options.maxSize) chunks.push(chunk);
-				else chunks.length = 0;
+				if (received <= options.maxSize && !noRoom && (memory?.add(chunk.length) ?? true)) {
+					chunks.push(chunk);
+					return;
+				}
+				// Nothing more is kept; the sender hears why when the message ends.
+				noRoom ||= received <= options.maxSize;
+				chunks = [];
+				memory?.release();
 			});
-			stream.on("end", async () => {
-				if (stream.sizeExceeded) {
-					const error = Object.assign(new Error("Message exceeds size limit"), { responseCode: 552 });
-					callback(error);
-					return;
-				}
+			if (memory) arriving.set(session.id, memory);
+			stream.on("end", () => {
+				arriving.delete(session.id);
 				const raw = Buffer.concat(chunks);
-				let attachmentLimitReason: string | null;
-				try {
-					attachmentLimitReason = await inboundAttachmentLimitReasonFromRaw(toArrayBuffer(raw));
-				} catch (error) {
-					console.error("SMTP attachment inspection failed", error);
-					callback(Object.assign(new Error("Temporary failure, try again later"), { responseCode: 451 }));
-					return;
-				}
-				if (attachmentLimitReason) {
-					callback(Object.assign(new Error(attachmentLimitReason), { responseCode: 552 }));
-					return;
-				}
-				const from = session.envelope.mailFrom ? session.envelope.mailFrom.address : "";
-				const headers = parseHeaders(raw);
-				// No SPF/DKIM/DMARC verification happens here, so anything the sender wrote is untrusted.
-				for (const name of UNTRUSTED_HEADERS) delete headers[name];
-				const senderIp = isPublicIpv4(session.remoteAddress) ? session.remoteAddress : undefined;
-				const verdicts = await verifySmtpAuthentication(raw, {
-					ip: session.remoteAddress,
-					helo: session.hostNameAppearsAs,
-					sender: from,
-					mta: options.hostname,
-				});
-				// The stored copy must not pass for mail SES received. Forwards keep the original bytes (and signatures).
-				const stored = stripProviderTrace(raw);
-				let rejectReason: string | null = null;
-				for (const recipient of session.envelope.rcptTo) {
-					const result = await intakeIncomingMail(
-						env,
-						{ from, to: recipient.address, raw: toArrayBuffer(stored), headers, senderIp, verdicts },
-						{
-							reject: (reason) => {
-								rejectReason = reason;
-							},
-							forward: async (destination, extra) => mailer.sendRaw(from, destination, prependHeaders(raw, extra)),
-						},
-					).catch((error) => {
-						console.error(`SMTP intake failed for ${recipient.address}`, error);
-						return null;
+				chunks = [];
+				const receive = async () => {
+					if (stream.sizeExceeded) throw smtpError(552, "Message exceeds size limit");
+					if (noRoom) throw smtpError(451, "Too much mail at once, try again later");
+					const work = () => receiveMessage(env, mailer, options.hostname, raw, session);
+					await (env.MAIL_MEMORY ? env.MAIL_MEMORY.inTurn(raw.length, work) : work());
+				};
+				receive()
+					.finally(() => memory?.release())
+					.then(() => callback(), (error) => {
+						if ((error as { responseCode?: number }).responseCode) return callback(error);
+						console.error("SMTP intake failed", error);
+						callback(smtpError(451, "Temporary failure, try again later"));
 					});
-					if (!result) {
-						callback(Object.assign(new Error("Temporary failure, try again later"), { responseCode: 451 }));
-						return;
-					}
-				}
-				if (rejectReason) {
-					callback(Object.assign(new Error(rejectReason), { responseCode: 550 }));
-					return;
-				}
-				callback();
 			});
 		},
 	});
@@ -150,6 +123,38 @@ export function startSmtpListener(
 		console.log(`SMTP inbound listening on ${options.host ?? "0.0.0.0"}:${options.port}`);
 	});
 	return server;
+}
+
+function smtpError(responseCode: number, message: string) {
+	return Object.assign(new Error(message), { responseCode });
+}
+
+/** Checks a complete message and stores it for each recipient. Throws the SMTP error the sender should get. */
+async function receiveMessage(env: CloudflareEnv, mailer: Mailer, hostname: string | undefined, raw: Buffer, session: SMTPServerSession) {
+	const attachmentLimitReason = await inboundAttachmentLimitReasonFromRaw(toArrayBuffer(raw));
+	if (attachmentLimitReason) throw smtpError(552, attachmentLimitReason);
+	const from = session.envelope.mailFrom ? session.envelope.mailFrom.address : "";
+	const headers = parseHeaders(raw);
+	// No SPF/DKIM/DMARC verification happens here, so anything the sender wrote is untrusted.
+	for (const name of UNTRUSTED_HEADERS) delete headers[name];
+	const senderIp = isPublicIpv4(session.remoteAddress) ? session.remoteAddress : undefined;
+	const verdicts = await verifySmtpAuthentication(raw, { ip: session.remoteAddress, helo: session.hostNameAppearsAs, sender: from, mta: hostname });
+	// The stored copy must not pass for mail SES received. Forwards keep the original bytes (and signatures).
+	const stored = toArrayBuffer(stripProviderTrace(raw));
+	let rejectReason: string | null = null;
+	for (const recipient of session.envelope.rcptTo) {
+		await intakeIncomingMail(
+			env,
+			{ from, to: recipient.address, raw: stored, headers, senderIp, verdicts },
+			{
+				reject: (reason) => {
+					rejectReason = reason;
+				},
+				forward: async (destination, extra) => mailer.sendRaw(from, destination, prependHeaders(raw, extra)),
+			},
+		);
+	}
+	if (rejectReason) throw smtpError(550, rejectReason);
 }
 
 /**
@@ -165,12 +170,14 @@ async function refuseRecipient(env: CloudflareEnv, from: string, to: string) {
 
 /** The message without the sender's own `X-SES-*` receipt headers. */
 export function stripProviderTrace(raw: Buffer): Buffer {
+	// Only the headers are turned into text: the whole message as a string would be another copy of it.
+	const bytes = raw as unknown as { indexOf(text: string): number };
+	const ends = ["\r\n\r\n", "\n\n"].map((gap) => bytes.indexOf(gap)).filter((index) => index >= 0);
+	const end = ends.length ? Math.min(...ends) : raw.length;
 	// Buffer.from keeps the bytes one to one; the Workers types do not know Buffer's own toString.
-	const text = Buffer.from(raw).toString("latin1");
-	const end = text.search(/\r?\n\r?\n/);
-	const block = end >= 0 ? text.slice(0, end) : text;
+	const block = Buffer.from(raw.subarray(0, end)).toString("latin1");
 	const cleaned = block.replace(/^x-ses-(?:receipt|spam-verdict|virus-verdict)[ \t]*:.*(?:\r?\n[ \t].*)*(?:\r?\n|$)/gim, "");
-	return cleaned === block ? raw : Buffer.from(cleaned + text.slice(block.length), "latin1");
+	return cleaned === block ? raw : Buffer.concat([Buffer.from(cleaned, "latin1"), raw.subarray(end)]);
 }
 
 /** Header map in the shape the Worker handler provides: lower-cased names, folded lines joined. */
@@ -201,6 +208,8 @@ export function prependHeaders(raw: Buffer, headers: Record<string, string>): Bu
 	return lines ? Buffer.concat([Buffer.from(lines, "latin1"), raw]) : raw;
 }
 
+/** The bytes as an ArrayBuffer, without copying when the buffer has one to itself. Callers only read it. */
 function toArrayBuffer(buffer: Buffer): ArrayBuffer {
+	if (buffer.byteLength === buffer.buffer.byteLength) return buffer.buffer as ArrayBuffer;
 	return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength) as ArrayBuffer;
 }
