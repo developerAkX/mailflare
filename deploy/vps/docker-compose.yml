@@ -1,0 +1,37 @@
+# Mailflare on a server that already runs Traefik, such as a Dokploy host. No port is opened: web traffic comes through
+# Traefik, and mail arrives over HTTPS from the relay Worker. Setup steps: docs/deploy-vps.md
+#   MAILFLARE_IMAGE  the image to run, pinned to a version or sha tag
+#   MAIL_HOST        the public host name, such as mail.example.com
+#   PROXY_NETWORK    Traefik's Docker network (Dokploy: dokploy-network)
+services:
+  mailflare:
+    image: ${MAILFLARE_IMAGE:?Set MAILFLARE_IMAGE}
+    restart: unless-stopped
+    stop_grace_period: 15s
+    mem_limit: 384m
+    env_file: .env
+    environment:
+      APP_URL: https://${MAIL_HOST:?Set MAIL_HOST}
+      TRUST_PROXY: "1"
+      SMTP_INBOUND_PORT: "0"
+    volumes:
+      - mailflare-data:/data
+    networks: [proxy]
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${PROXY_NETWORK:-dokploy-network}
+      - traefik.http.routers.mailflare.rule=Host(`${MAIL_HOST}`)
+      - traefik.http.routers.mailflare.entrypoints=websecure
+      - traefik.http.routers.mailflare.tls.certresolver=${CERT_RESOLVER:-letsencrypt}
+      - traefik.http.services.mailflare.loadbalancer.server.port=3000
+
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-dokploy-network}
+
+volumes:
+  mailflare-data:
