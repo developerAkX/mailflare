@@ -31,7 +31,9 @@ test("batches started together all commit", async (t) => {
 test("a failing batch rolls back its own writes and nobody else's", async (t) => {
 	const { database, insert, names } = open(t);
 	await insert("taken").run();
-	const failing = assert.rejects(database.batch([insert("lost"), insert("taken")]), /UNIQUE/);
+	// Plugins and tests may wrap statements, so a batch only relies on the public methods.
+	const wrapped = { run: async () => insert("taken").run() };
+	const failing = assert.rejects(database.batch([insert("lost"), wrapped, insert("also lost")]), /UNIQUE/);
 	await Promise.all([failing, insert("other request").run()]);
 	assert.deepEqual(names(), ["other request", "taken"]);
 });
