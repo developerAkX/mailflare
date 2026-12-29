@@ -5,7 +5,7 @@ Receive with **Email Routing** (the default) and send with **Cloudflare Email Se
 ## Prerequisites
 
 - A domain on Cloudflare DNS and a [`CF_TOKEN`](deploy-cloudflare.md#1-create-cf_token).
-- For sending: Email Sending permission, and a Paid Workers plan when Mailflare runs on Workers. [Docker](deploy-docker.md#sending-mail) sends through the REST API without one.
+- For sending: Email Sending permission, and a Paid Workers plan when Mailflare runs on Workers. [Docker](deploy-docker.md#sending-mail) sends through the REST API; without that plan Cloudflare delivers only to verified addresses.
 
 ## Set up
 
@@ -13,7 +13,7 @@ Follow the [setup steps](providers.md#set-up-a-provider) with the Cloudflare car
 
 ## Large attachments
 
-Cloudflare caps a message at 5 MiB, so large files are sent as [download links](api.md#size-limits).
+Cloudflare takes messages up to 25 MiB. Files past the admin's direct-attach limit (20 MB by default) are sent as [download links](api.md#size-limits).
 
 ## Clean up
 

@@ -4,9 +4,15 @@ import { extname, join, resolve, sep } from "node:path";
 /** A fixed-window limiter with the `RateLimit` binding's shape. */
 export function openRateLimiter(limit: number, periodSeconds: number): RateLimit {
 	const windows = new Map<string, { count: number; resetAt: number }>();
+	let nextSweep = 0;
 	return {
 		async limit({ key }: { key: string }) {
 			const now = Date.now();
+			// Keys are client addresses, so without this the map grows with every visitor.
+			if (now >= nextSweep) {
+				for (const [name, { resetAt }] of windows) if (resetAt <= now) windows.delete(name);
+				nextSweep = now + periodSeconds * 1000;
+			}
 			const current = windows.get(key);
 			if (!current || current.resetAt <= now) {
 				windows.set(key, { count: 1, resetAt: now + periodSeconds * 1000 });

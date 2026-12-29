@@ -88,7 +88,7 @@ Resend and Amazon SES also work, per domain ([providers](providers.md)).
 
 1. Point the domain's MX record at your server.
 2. Set `MAIL_HOSTNAME` to that host name.
-3. Make sure port 25 is open. Many clouds block it by default; Hetzner and most VPS providers do not.
+3. Make sure port 25 is open. Many providers, including AWS and Hetzner, block port 25 until you ask. Outgoing port 25 is blocked more often than incoming.
 4. Create the MX, SPF and DMARC records listed on the domain page in the app.
 
 Reject rules and addresses that do not exist answer the sender with error 550. A domain that is still pending answers 451, so the sender tries again later. Forward rules relay through your outbound SMTP.
@@ -108,7 +108,7 @@ The relay posts signed messages to `/api/inbound` and applies the server's rejec
 | Method | Set up |
 | --- | --- |
 | Any SMTP relay (host, Amazon SES, Postmark, Mailgun, Postfix) | `SMTP_URL=smtps://user:pass@host:465`, or `smtp://` with STARTTLS |
-| Cloudflare Email Sending (REST API, no Workers plan) | `CF_ACCOUNT_ID` and `CF_TOKEN` with Email Sending: Edit; the zone must have Email Sending set up |
+| Cloudflare Email Sending (REST API; without a paid Workers plan only to verified addresses) | `CF_ACCOUNT_ID` and `CF_TOKEN` with Email Sending: Edit; the zone must have Email Sending set up |
 | Resend or Amazon SES, per domain | Credentials on the domain page or in the variables below; see [providers](providers.md) |
 
 Set `SMTP_TLS_REJECT_UNAUTHORIZED=false` only for a relay with a self-signed certificate on a private network. Per-domain Resend or SES needs `CF_TOKEN` so Mailflare can manage DNS, and `APP_URL` for receiving.
@@ -151,7 +151,7 @@ Migrations run at startup. If one fails, the container exits; see the logs. To r
 
 | Task | Note |
 | --- | --- |
-| Backups | Daily at 02:00 UTC and from the Backups page, into `/data/blobs/backups`. Back up the whole volume for a full copy. |
+| Backups | Off until you turn on **Automatic backup** on the Backups page; then at 02:00 UTC into `/data/blobs/backups`, or into S3 when that is the file storage. Back up the whole volume for a full copy. |
 | Logs | `docker compose logs -f mailflare` |
 | Memory | About 65 MB idle and 115 to 165 MB in light use. Limit the container to 384 MB or more ([details](memory.md)). |
 | Queues | Jobs are kept in `/data/queue.sqlite` and continue after a restart or a crash. Mail that was being sent when the server died is marked failed and never sent again by itself, because it may already have arrived. Scheduled mail more than 24 hours late is marked failed too. Incoming mail that still fails after about 4 hours of retries is kept in `/data/blobs/dead`. An IMAP import has to be resumed by hand, because its password is never stored. |

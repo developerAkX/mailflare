@@ -18,8 +18,9 @@ jobs:
   build:
     # Update Mailflare copies .github/workflows into every installation
     # repository; this keeps the image from being built (and using Actions
-    # minutes) there.
-    if: github.repository == 'coworkinc/mailflare'
+    # minutes) there. A repository that wants its own image sets the variable
+    # PUBLISH_IMAGE to true.
+    if: github.repository == 'coworkinc/mailflare' || vars.PUBLISH_IMAGE == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -83,7 +84,7 @@ jobs:
           retention-days: 1
 
   merge:
-    if: github.repository == 'coworkinc/mailflare'
+    if: github.repository == 'coworkinc/mailflare' || vars.PUBLISH_IMAGE == 'true'
     runs-on: ubuntu-24.04
     needs: build
     permissions:
