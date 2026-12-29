@@ -13,6 +13,8 @@ interface CloudflareEnv {
 	EMAIL: SendEmail;
 	BUCKET: R2Bucket;
 	INBOUND_QUEUE: Queue<import("./src/lib/email/inbound").InboundQueueMessage>;
+	/** Self-hosted only: bounds the memory large incoming messages take. */
+	MAIL_MEMORY?: import("./src/lib/email/mail-memory-types").MailMemory;
 	AGENT_QUEUE?: Queue<{ kind: "agent.draft"; jobId: string }>;
 	AI?: Ai;
 	AI_MODEL?: string;

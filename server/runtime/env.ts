@@ -4,12 +4,19 @@ import { getDatabaseConfig, withDatabase } from "@/db/with-database";
 import { withStorage } from "@/lib/storage";
 import { openFileBucket } from "./file-bucket";
 import { mailerConfigFromEnv, openMailer, type Mailer } from "./mailer";
+import { NodeMailMemory } from "./mail-memory";
 import { openAssets, openRateLimiter } from "./misc";
 import { openQueue, type InProcessQueue } from "./queue";
 import { QueueStore } from "./queue-store";
 import { RealtimeHubRegistry } from "./realtime";
 import { openSqliteDatabase, type SqliteDatabase } from "./sqlite-database";
 import type { NodeRuntime } from "./types";
+
+/** Room for two messages with the largest attachments. */
+const MAIL_MEMORY_BYTES = 72 * 1024 * 1024;
+
+/** Largest message the SMTP listener takes. */
+export const smtpMaxSize = () => Number(process.env.SMTP_MAX_SIZE ?? 36 * 1024 * 1024);
 
 function optional(name: string): string | undefined {
 	const value = process.env[name]?.trim();
@@ -43,6 +50,7 @@ export function createNodeRuntime(): NodeRuntime {
 		INBOUND_QUEUE: inboundQueue,
 		OUTBOUND_QUEUE: outboundQueue,
 		AGENT_QUEUE: agentQueue,
+		MAIL_MEMORY: new NodeMailMemory(Math.max(MAIL_MEMORY_BYTES, smtpMaxSize())),
 		AI_MODEL: optional("AI_MODEL"),
 		AI_BASE_URL: optional("AI_BASE_URL"),
 		AI_API_KEY: optional("AI_API_KEY"),

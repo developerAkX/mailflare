@@ -3,8 +3,9 @@ import { RequestBodyTooLargeError } from "./errors";
 /**
  * Reads a request body without ever buffering more than maxBytes. A declared Content-Length over the
  * cap is refused up front; chunked or understated bodies are cut off as soon as the cap is crossed.
+ * `onChunk` hears the size of each part before it is kept and may throw to stop reading.
  */
-export async function readRawBody(request: Pick<Request, "headers" | "body">, maxBytes: number): Promise<ArrayBuffer> {
+export async function readRawBody(request: Pick<Request, "headers" | "body">, maxBytes: number, onChunk?: (bytes: number) => void): Promise<ArrayBuffer> {
 	assertRequestSize(request, maxBytes);
 	const reader = request.body?.getReader();
 	if (!reader) return new ArrayBuffer(0);
@@ -17,6 +18,12 @@ export async function readRawBody(request: Pick<Request, "headers" | "body">, ma
 		if (total > maxBytes) {
 			await reader.cancel().catch(() => {});
 			throw new RequestBodyTooLargeError("Request body is too large");
+		}
+		try {
+			onChunk?.(value.byteLength);
+		} catch (error) {
+			await reader.cancel().catch(() => {});
+			throw error;
 		}
 		chunks.push(value);
 	}

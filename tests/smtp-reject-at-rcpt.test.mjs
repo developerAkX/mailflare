@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { once } from "node:events";
+import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,6 +17,7 @@ await build({
 			export { SqliteDatabase } from "./server/runtime/sqlite-database.ts";
 			export { applyMigrations } from "./server/runtime/migrate.ts";
 			export { startSmtpListener } from "./server/runtime/smtp.ts";
+			export { NodeMailMemory } from "./server/runtime/mail-memory.ts";
 		`,
 		resolveDir: root,
 		sourcefile: "smtp-reject-entry.ts",
@@ -40,10 +42,10 @@ await build({
 		},
 	}],
 });
-const { SqliteDatabase, applyMigrations, startSmtpListener } = await import(pathToFileURL(join(directory, "entry.mjs")).href);
+const { SqliteDatabase, applyMigrations, startSmtpListener, NodeMailMemory } = await import(pathToFileURL(join(directory, "entry.mjs")).href);
 
 /** A listener on a fresh database holding the admin, plus whatever `rows` inserts. */
-async function listen(t, rows) {
+async function listen(t, rows, bindings = {}) {
 	t.mock.method(console, "log", () => {});
 	const database = new SqliteDatabase(":memory:");
 	t.after(() => database.db.close());
@@ -54,14 +56,15 @@ async function listen(t, rows) {
 		DB: database,
 		BUCKET: { put: async () => {} },
 		INBOUND_QUEUE: { send: async (payload) => { queued.push(payload.to); } },
+		...bindings,
 	};
 	const mailer = { sendRaw: async () => true };
 	const server = startSmtpListener(env, mailer, { port: 0, host: "127.0.0.1", maxSize: 1e6, hostname: "mx.test", tls: null });
 	t.after(() => server.close());
 	if (!server.server.listening) await once(server.server, "listening");
 	const transport = nodemailer.createTransport({ host: "127.0.0.1", port: server.server.address().port, secure: false, ignoreTLS: true });
-	const send = (to) => transport.sendMail({ from: "a@ext.test", to, subject: "hi", text: "body" });
-	return { database, queued, send };
+	const send = (to, text = "body") => transport.sendMail({ from: "a@ext.test", to, subject: "hi", text });
+	return { database, queued, send, port: server.server.address().port };
 }
 
 test("a recipient blocked by a reject rule is refused at RCPT TO and the others still get the message", async (t) => {
@@ -107,4 +110,26 @@ test("an address nothing delivers is refused instead of accepted and dropped", a
 	const taken = ["me+tag@one.test", "anyone@all.test", "mailflare-reports@one.test", "list@bulk.test"];
 	assert.deepEqual((await send(taken)).accepted, taken);
 	assert.deepEqual(queued, taken);
+});
+
+test("a large message without room is put off, and one cut off in the middle gives its room back", async (t) => {
+	const { queued, send, port } = await listen(t, `
+		INSERT INTO domains (id, user_id, hostname, zone_id, status, created_at) VALUES ('one', 'admin', 'one.test', 'z', 'active', 1);
+		INSERT INTO mailboxes (id, user_id, domain_id, local_part, created_at) VALUES ('me', 'admin', 'one', 'me', 1);
+	`, { MAIL_MEMORY: new NodeMailMemory(300 * 1024) });
+	const text = (kilobytes) => `${"x".repeat(1022)}\r\n`.repeat(kilobytes);
+
+	const socket = connect(port, "127.0.0.1");
+	for (const command of ["EHLO ext.test", "MAIL FROM:<a@ext.test>", "RCPT TO:<me@one.test>", "DATA", text(500)]) {
+		await once(socket, "data");
+		socket.write(command.endsWith("\n") ? command : `${command}\r\n`);
+	}
+	// The unfinished message holds most of the room.
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	await assert.rejects(send("me@one.test", text(500)), { responseCode: 451 });
+	await send("me@one.test");
+	socket.destroy();
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	await send("me@one.test", text(500));
+	assert.deepEqual(queued, ["me@one.test", "me@one.test"]);
 });

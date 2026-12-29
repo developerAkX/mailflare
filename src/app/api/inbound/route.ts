@@ -3,7 +3,9 @@ import { getEnv } from "@/lib/cloudflare";
 import { intakeIncomingMail } from "@/lib/email/incoming-service";
 import { verifyInboundSignature, verifyInboundSignatureV2 } from "@/lib/email/intake-signature";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
+import { isMailMemoryBusy, MailMemoryBusyError } from "@/lib/email/mail-memory-utils";
 import { findRecipientRefusal } from "@/lib/email/recipient-check";
+import type { MailMemoryHold } from "@/lib/email/mail-memory-types";
 import { RequestBodyTooLargeError } from "@/lib/http/errors";
 import { readRawBody } from "@/lib/http/request";
 import { readHeaderMap } from "@/lib/email/provider-trace";
@@ -22,6 +24,18 @@ const MAX_RELAY_BYTES = 25 * 1024 * 1024;
  */
 export async function POST(request: Request) {
 	const env = getEnv();
+	const memory = env.MAIL_MEMORY?.hold();
+	try {
+		return await receive(env, request, memory);
+	} catch (error) {
+		if (isMailMemoryBusy(error)) return NextResponse.json({ error: (error as Error).message }, { status: 503 });
+		throw error;
+	} finally {
+		memory?.release();
+	}
+}
+
+async function receive(env: CloudflareEnv, request: Request, memory: MailMemoryHold | undefined) {
 	const secret = env.INBOUND_WEBHOOK_SECRET?.trim();
 	if (!secret) return NextResponse.json({ error: "INBOUND_WEBHOOK_SECRET is not configured" }, { status: 503 });
 
@@ -33,11 +47,17 @@ export async function POST(request: Request) {
 	try {
 		raw = uploadKey
 			? await readUpload(env, uploadKey, RELAY_UPLOAD_OWNER, MAX_RELAY_BYTES)
-			: await readRawBody(request, MAX_RELAY_BYTES);
+			: await readRawBody(request, MAX_RELAY_BYTES, (bytes) => {
+				if (memory && !memory.add(bytes)) throw new MailMemoryBusyError();
+			});
 	} catch (error) {
 		if (error instanceof RequestBodyTooLargeError) return NextResponse.json({ error: "Message exceeds the 25 MiB receiving limit" }, { status: 413 });
 		throw error;
 	}
+	return env.MAIL_MEMORY ? env.MAIL_MEMORY.inTurn(raw.byteLength, () => handle(env, request, secret, raw, uploadKey)) : handle(env, request, secret, raw, uploadKey);
+}
+
+async function handle(env: CloudflareEnv, request: Request, secret: string, raw: ArrayBuffer, uploadKey: string | null) {
 	const from = request.headers.get("x-mailflare-from") ?? "";
 	const to = request.headers.get("x-mailflare-to") ?? "";
 	const signature = request.headers.get("x-mailflare-signature") ?? "";

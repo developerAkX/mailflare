@@ -4,14 +4,14 @@ What the self-hosted container uses, how it was measured, and what is left to sa
 
 ## Results
 
-Megabytes, as `docker stats` shows them (container memory minus inactive file cache). One arm64 container with SQLite, the starter plugins and no memory limit. The last column is the median of three runs; the first is one run made beside them.
+Megabytes, as `docker stats` shows them (container memory minus inactive file cache). One arm64 container with SQLite, the starter plugins and no memory limit. The last column is the median and range of three runs; the first is one run.
 
 | | v0.7.3 | Now |
 | --- | --- | --- |
-| Idle, 70 seconds after start | 146 | 58 (58 to 66) |
-| Light use, median | 230 | 113 (112 to 117) |
-| Light use, highest | 312 | 149 (146 to 152) |
-| After light use | 312 | 123 (121 to 127) |
+| Idle, 70 seconds after start | 146 | 64 (61 to 71) |
+| Light use, median | 230 | 123 (116 to 143) |
+| Light use, highest | 312 | 151 (143 to 165) |
+| After light use | 312 | 136 (126 to 154) |
 
 Idle stays below 100 MB; an installation in use does not. Memory does not return to the idle figure after use, because code that has been loaded stays loaded.
 
@@ -19,7 +19,9 @@ Light use is what `scripts/measure-memory.mjs` does in about ten seconds: sign i
 
 ## Setting a limit
 
-Leave room above these figures. A limit near 100 MB would stop the server in the middle of work, and one 24 MB attachment alone was received in a container limited to 384 MB.
+Limit the container to 384 MB or more. With that limit the server kept running while eight messages with 24 MB attachments arrived at once. A limit near 100 MB would stop it in the middle of work.
+
+Large incoming messages are handled one after the other, and at most 72 MB of them is held while they arrive. A message that does not fit gets a temporary error (451 over SMTP, 503 to the relay), so the sending server tries again later. Messages below 256 KB are never held back.
 
 ## Measuring again
 
@@ -40,6 +42,7 @@ It needs Docker with cgroup v2 and about a minute and a half per run. It uses th
 | BIMI logo validation, which Mailflare does not use, is left out of `mailauth` | `scripts/build-server.mjs` |
 | Server code is stored with one byte per character | `scripts/ascii-output.mjs` |
 | Screens behind the sign-in are rendered in the browser only; they never had content before that | `src/plugins/app-screens-server.ts` |
+| Large incoming messages take turns | `server/runtime/mail-memory.ts` |
 | The health check is a shell command, not a second Node process | `Dockerfile` |
 | Node favours size over speed, and freed memory goes back to the system sooner | `CMD` and `MALLOC_*` in `Dockerfile` |
 

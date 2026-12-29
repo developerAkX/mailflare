@@ -16,7 +16,7 @@ import { applyPendingMigrations } from "@/lib/migrations/service";
 import { processPluginJob } from "@/lib/plugins/host";
 import { applyPluginMigrations } from "@/lib/plugins/migrations";
 import { INBOUND_MAX_RETRIES, isImportJobMessage, isInboundQueueMessage, isPluginJobMessage, isWebhookRetryMessage } from "../worker-utils";
-import { createNodeRuntime } from "./runtime/env";
+import { createNodeRuntime, smtpMaxSize } from "./runtime/env";
 import { resolveMaxHeaderSize } from "./runtime/http-options";
 import { completeInterruptedInbound, inboundRetryDelay, setInboundMailAside } from "./runtime/inbound-recovery";
 import { failOutboundJob, recoverOutboundJobs } from "./runtime/outbound-recovery";
@@ -65,7 +65,8 @@ async function main() {
 	runtime.inboundQueue.setConsumer(async (body, { interruptions }) => {
 		if (!isInboundQueueMessage(body)) return;
 		if (interruptions) await completeInterruptedInbound(env, body);
-		await processInboundMessage(env, body);
+		const stored = await env.BUCKET.head(body.rawR2Key);
+		await env.MAIL_MEMORY!.inTurn(stored?.size ?? 0, () => processInboundMessage(env, body), { patient: true });
 	}, {
 		concurrency: 2,
 		maxRetries: INBOUND_MAX_RETRIES,
@@ -177,7 +178,7 @@ async function main() {
 		smtp = startSmtpListener(env, runtime.mailer, {
 			port: smtpPort,
 			host: process.env.SMTP_INBOUND_HOST,
-			maxSize: Number(process.env.SMTP_MAX_SIZE ?? 36 * 1024 * 1024),
+			maxSize: smtpMaxSize(),
 			hostname: process.env.MAIL_HOSTNAME,
 			tls: process.env.SMTP_TLS_KEY && process.env.SMTP_TLS_CERT ? { keyPath: process.env.SMTP_TLS_KEY, certPath: process.env.SMTP_TLS_CERT } : null,
 		});
