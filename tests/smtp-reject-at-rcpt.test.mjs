@@ -42,18 +42,13 @@ await build({
 });
 const { SqliteDatabase, applyMigrations, startSmtpListener } = await import(pathToFileURL(join(directory, "entry.mjs")).href);
 
-test("a recipient blocked by a reject rule is refused at RCPT TO and the others still get the message", async (t) => {
+/** A listener on a fresh database holding the admin, plus whatever `rows` inserts. */
+async function listen(t, rows) {
 	t.mock.method(console, "log", () => {});
 	const database = new SqliteDatabase(":memory:");
 	t.after(() => database.db.close());
 	await applyMigrations(database, join(root, "drizzle/migrations"));
-	database.db.exec(`
-		INSERT INTO users (id, email, password_hash, name, role, is_primary_admin, created_at) VALUES ('admin', 'owner@one.test', 'hash', 'Owner', 'admin', 1, 1);
-		INSERT INTO domains (id, user_id, hostname, zone_id, status, created_at) VALUES ('one', 'admin', 'one.test', 'z', 'active', 1);
-		INSERT INTO mailboxes (id, user_id, domain_id, local_part, created_at) VALUES ('me', 'admin', 'one', 'me', 1), ('blocked', 'admin', 'one', 'blocked', 1);
-		INSERT INTO routing_rules (id, user_id, domain_id, scope, pattern, action, match_field, match_operator, match_value, reject_reason, enabled, priority, created_at)
-			VALUES ('r', 'admin', 'one', 'domain', 'blocked@one.test', 'reject', 'recipient', 'exact', 'blocked@one.test', 'No mail for this address', 1, 10, 1);
-	`);
+	database.db.exec(`INSERT INTO users (id, email, password_hash, name, role, is_primary_admin, created_at) VALUES ('admin', 'owner@one.test', 'hash', 'Owner', 'admin', 1, 1); ${rows}`);
 	const queued = [];
 	const env = {
 		DB: database,
@@ -65,8 +60,19 @@ test("a recipient blocked by a reject rule is refused at RCPT TO and the others 
 	t.after(() => server.close());
 	if (!server.server.listening) await once(server.server, "listening");
 	const transport = nodemailer.createTransport({ host: "127.0.0.1", port: server.server.address().port, secure: false, ignoreTLS: true });
+	const send = (to) => transport.sendMail({ from: "a@ext.test", to, subject: "hi", text: "body" });
+	return { database, queued, send };
+}
 
-	const info = await transport.sendMail({ from: "a@ext.test", to: ["me@one.test", "blocked@one.test"], subject: "hi", text: "body" });
+test("a recipient blocked by a reject rule is refused at RCPT TO and the others still get the message", async (t) => {
+	const { database, queued, send } = await listen(t, `
+		INSERT INTO domains (id, user_id, hostname, zone_id, status, created_at) VALUES ('one', 'admin', 'one.test', 'z', 'active', 1);
+		INSERT INTO mailboxes (id, user_id, domain_id, local_part, created_at) VALUES ('me', 'admin', 'one', 'me', 1), ('blocked', 'admin', 'one', 'blocked', 1);
+		INSERT INTO routing_rules (id, user_id, domain_id, scope, pattern, action, match_field, match_operator, match_value, reject_reason, enabled, priority, created_at)
+			VALUES ('r', 'admin', 'one', 'domain', 'blocked@one.test', 'reject', 'recipient', 'exact', 'blocked@one.test', 'No mail for this address', 1, 10, 1);
+	`);
+
+	const info = await send(["me@one.test", "blocked@one.test"]);
 	assert.deepEqual(info.accepted, ["me@one.test"]);
 	assert.deepEqual(info.rejected, ["blocked@one.test"]);
 	assert.match(info.rejectedErrors[0].response, /^550 No mail for this address/);
@@ -75,6 +81,30 @@ test("a recipient blocked by a reject rule is refused at RCPT TO and the others 
 	assert.equal(rule.match_count, 1);
 
 	// Every recipient blocked: nodemailer gives up before DATA.
-	await assert.rejects(transport.sendMail({ from: "a@ext.test", to: "blocked@one.test", subject: "hi", text: "body" }), /No mail for this address/);
+	await assert.rejects(send("blocked@one.test"), /No mail for this address/);
 	assert.deepEqual(queued, ["me@one.test"]);
+});
+
+test("an address nothing delivers is refused instead of accepted and dropped", async (t) => {
+	const { queued, send } = await listen(t, `
+		INSERT INTO domains (id, user_id, hostname, zone_id, status, created_at) VALUES
+			('one', 'admin', 'one.test', 'z', 'active', 1), ('all', 'admin', 'all.test', 'z', 'active', 1),
+			('bulk', 'admin', 'bulk.test', 'z', 'active', 1), ('new', 'admin', 'new.test', 'z', 'pending', 1);
+		INSERT INTO mailboxes (id, user_id, domain_id, local_part, disabled, created_at) VALUES ('me', 'admin', 'one', 'me', 0, 1), ('off', 'admin', 'one', 'off', 1, 1);
+		INSERT INTO domain_deliverability (domain_id, reports_enabled, updated_at) VALUES ('one', 1, 1);
+		INSERT INTO routing_rules (id, user_id, domain_id, mailbox_id, scope, pattern, action, match_field, match_operator, match_value, enabled, priority, created_at) VALUES
+			('c', 'admin', 'all', 'me', 'domain', '*', 'store', 'recipient', 'contains', '*', 1, 0, 1),
+			('b', 'admin', 'bulk', 'me', 'domain', '*', 'store', 'mail_type', 'exact', 'bulk', 1, 0, 1);
+	`);
+	await assert.rejects(send("typo@one.test"), { responseCode: 550 });
+	await assert.rejects(send("off@one.test"), { responseCode: 550 });
+	await assert.rejects(send("me@other.test"), { responseCode: 550 });
+	// Not active yet: the sender keeps the message and tries again.
+	await assert.rejects(send("me@new.test"), { responseCode: 451 });
+	assert.deepEqual(queued, []);
+
+	// A plus address, a catch-all, the report address and a rule that needs the headers all still take mail.
+	const taken = ["me+tag@one.test", "anyone@all.test", "mailflare-reports@one.test", "list@bulk.test"];
+	assert.deepEqual((await send(taken)).accepted, taken);
+	assert.deepEqual(queued, taken);
 });
