@@ -153,7 +153,7 @@ Migrations run at startup. If one fails, the container exits; see the logs. To r
 | --- | --- |
 | Backups | Daily at 02:00 UTC and from the Backups page, into `/data/blobs/backups`. Back up the whole volume for a full copy. |
 | Logs | `docker compose logs -f mailflare` |
-| Queues | **Jobs live in memory and are lost on restart.** Unsent scheduled and undo-send mail is not sent. Incoming mail whose job is lost stays unparsed, and its raw file is deleted after 24 hours by the nightly cleanup. |
+| Queues | Jobs are kept in `/data/queue.sqlite` and continue after a restart or a crash. Mail that was being sent when the server died is marked failed and never sent again by itself, because it may already have arrived. Scheduled mail more than 24 hours late is marked failed too. Incoming mail that still fails after about 4 hours of retries is kept in `/data/blobs/dead`. An IMAP import has to be resumed by hand, because its password is never stored. |
 
 ## Configuration reference
 

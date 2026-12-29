@@ -15,15 +15,24 @@ import { guardMtaStsHost, hostnameOf, isMtaStsHost } from "@/lib/deliverability/
 import { applyPendingMigrations } from "@/lib/migrations/service";
 import { processPluginJob } from "@/lib/plugins/host";
 import { applyPluginMigrations } from "@/lib/plugins/migrations";
-import { isImportJobMessage, isInboundQueueMessage, isPluginJobMessage, isWebhookRetryMessage } from "../worker-utils";
+import { INBOUND_MAX_RETRIES, isImportJobMessage, isInboundQueueMessage, isPluginJobMessage, isWebhookRetryMessage } from "../worker-utils";
 import { createNodeRuntime } from "./runtime/env";
 import { resolveMaxHeaderSize } from "./runtime/http-options";
+import { completeInterruptedInbound, inboundRetryDelay, setInboundMailAside } from "./runtime/inbound-recovery";
+import { failOutboundJob, recoverOutboundJobs } from "./runtime/outbound-recovery";
 import { isRealtimeOriginAllowed } from "./runtime/realtime-origin";
 import { serveFetch } from "./runtime/fetch-adapter";
 import { installPublicFetch } from "./runtime/public-fetch";
 import { applyMigrations } from "./runtime/migrate";
 import { startScheduler } from "./runtime/scheduler";
 import { startSmtpListener } from "./runtime/smtp";
+
+/** An external database may be shared with a server that is still sending, so its jobs count as abandoned only this late. */
+const EXTERNAL_RECOVERY_DELAY_MS = 15 * 60_000;
+/** Docker kills the container ten seconds after asking it to stop. */
+const SHUTDOWN_LIMIT_MS = 8000;
+
+const isScheduledSend = (body: unknown): body is OutboundQueueMessage => typeof body === "object" && body !== null && (body as { kind?: unknown }).kind === "email.scheduled";
 
 /**
  * The self-hosted entrypoint: one Node process serving the Next app, the
@@ -47,18 +56,38 @@ async function main() {
 		: (await applyPendingMigrations(env.DB)).applied;
 	if (migrated.length) console.log(`Applied ${migrated.length} migration(s): ${migrated.join(", ")}`);
 
-	runtime.inboundQueue.setConsumer(async (body) => {
-		if (isInboundQueueMessage(body)) await processInboundMessage(env, body);
+	const startedAt = new Date();
+	const recoverOutbound = () => recoverOutboundJobs(env, startedAt, new Set(runtime.outboundQueue.pending().filter(isScheduledSend).map(({ jobId }) => jobId)))
+		.catch((error) => console.error("Recovering outgoing mail failed", error));
+	if (runtime.database) await recoverOutbound();
+	else setTimeout(recoverOutbound, EXTERNAL_RECOVERY_DELAY_MS).unref();
+
+	runtime.inboundQueue.setConsumer(async (body, { interruptions }) => {
+		if (!isInboundQueueMessage(body)) return;
+		if (interruptions) await completeInterruptedInbound(env, body);
+		await processInboundMessage(env, body);
+	}, {
+		concurrency: 2,
+		maxRetries: INBOUND_MAX_RETRIES,
+		retryDelaySeconds: inboundRetryDelay,
+		giveUp: async (body, error) => {
+			if (isInboundQueueMessage(body)) await setInboundMailAside(env, body, error);
+		},
 	});
-	runtime.outboundQueue.setConsumer(async (body) => {
+	runtime.outboundQueue.setConsumer(async (body, { attempts }) => {
 		if (isWebhookRetryMessage(body)) await processWebhookRetry(env, body as WebhookRetryMessage);
-		else if (isImportJobMessage(body)) await processImportJob(env, body);
+		else if (isImportJobMessage(body)) await processImportJob(env, { ...body, attempt: attempts });
 		else if (isPluginJobMessage(body)) await processPluginJob(env, body);
 		else await processOutboundQueue(env, body as OutboundQueueMessage);
+	}, {
+		concurrency: 4,
+		giveUp: async (body, error) => {
+			if (isScheduledSend(body)) await failOutboundJob(env, body.jobId, body.messageId, error, false);
+		},
 	});
 	runtime.agentQueue.setConsumer(async (body) => {
 		if (typeof body === "object" && body !== null && (body as { kind?: unknown }).kind === "agent.draft" && typeof (body as { jobId?: unknown }).jobId === "string") await processAgentDraftJob(env, (body as { jobId: string }).jobId);
-	});
+	}, { concurrency: 1 });
 
 	// Next attaches its own "upgrade" listener, which closes any socket whose path
 	// matches a route (/api/realtime matches api/[...path]). Give it a server that
@@ -143,8 +172,9 @@ async function main() {
 	});
 
 	const smtpPort = Number(process.env.SMTP_INBOUND_PORT ?? 25);
+	let smtp: ReturnType<typeof startSmtpListener> | undefined;
 	if (smtpPort > 0) {
-		startSmtpListener(env, runtime.mailer, {
+		smtp = startSmtpListener(env, runtime.mailer, {
 			port: smtpPort,
 			host: process.env.SMTP_INBOUND_HOST,
 			maxSize: Number(process.env.SMTP_MAX_SIZE ?? 36 * 1024 * 1024),
@@ -154,13 +184,21 @@ async function main() {
 	}
 	const stopScheduler = startScheduler(env);
 
+	let stopping = false;
 	const shutdown = () => {
+		if (stopping) return;
+		stopping = true;
+		setTimeout(() => process.exit(0), SHUTDOWN_LIMIT_MS).unref();
 		stopScheduler();
-		runtime.inboundQueue.stop();
-		runtime.outboundQueue.stop();
-		runtime.agentQueue.stop();
-		server.close(() => process.exit(0));
-		setTimeout(() => process.exit(0), 5000).unref();
+		smtp?.close();
+		// An open live-update socket would keep the server from closing.
+		for (const socket of wss.clients) socket.terminate();
+		void Promise.all([
+			new Promise((done) => server.close(done)),
+			runtime.inboundQueue.stop(),
+			runtime.outboundQueue.stop(),
+			runtime.agentQueue.stop(),
+		]).then(() => process.exit(0));
 	};
 	process.on("SIGTERM", shutdown);
 	process.on("SIGINT", shutdown);
