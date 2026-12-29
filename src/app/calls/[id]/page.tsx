@@ -1,6 +1,6 @@
 "use client";
 
-import { AppPage } from "@/plugins/app-pages";
+import { AppPage } from "@/plugins/public-app-page";
 
 /** The guest page of a video call. The screen lives in the Cloudflare video provider; a build without it shows the "not available" notice. */
 export default function Page(props: Record<string, unknown>) {
