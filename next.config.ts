@@ -44,7 +44,10 @@ const nextConfig: NextConfig = {
 	turbopack: {
 		root: import.meta.dirname,
 		resolveAlias: runtime === "node"
-			? { "cloudflare:workers": "./server/runtime/cloudflare-workers.ts" }
+			? {
+				"cloudflare:workers": "./server/runtime/cloudflare-workers.ts",
+				"@/plugins/app-screens": { browser: "./src/plugins/app-screens.ts", default: "./src/plugins/app-screens-server.ts" },
+			}
 			: isVercel
 				? { "cloudflare:workers": "./server/runtime/cloudflare-workers-vercel.ts" }
 				: {},
@@ -52,7 +55,12 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ['mail.dev'],
 	// Page payloads hold no mail (pages fetch their own data), so one already fetched is reused and a click does not
 	// wait for the server again.
-	experimental: { serverActions: { bodySizeLimit: "100mb" }, staleTimes: { dynamic: 300, static: 300 } },
+	experimental: {
+		serverActions: { bodySizeLimit: "100mb" },
+		staleTimes: { dynamic: 300, static: 300 },
+		// Next would load every page and API route into memory at start; the self-hosted server loads each on first use.
+		...(runtime === "node" ? { preloadEntriesOnStart: false } : {}),
+	},
 	typescript: {
     // !! WARN !!
     // Dangerously allow production builds to successfully complete

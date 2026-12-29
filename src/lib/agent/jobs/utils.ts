@@ -1,6 +1,5 @@
 import { recordActivity } from "@/lib/activity/record";
 import { and, desc, eq, gt, gte, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
-import { generateText } from "ai";
 import { getDb } from "@/db";
 import { schemaDialect } from "@/db/dialect";
 import { agentDraftMetadata, agentJobs, mailboxAgentSettings, mailboxes, messages, users } from "@/db/schema";
@@ -10,11 +9,9 @@ import { getMailboxAccessLevel } from "@/lib/mailboxes/access";
 import { normalizeEmailAddress } from "@/lib/email/address";
 import { htmlToReadableText } from "@/lib/email/reply-content-utils";
 import { newId } from "@/lib/ids";
-import { getAgentModel } from "../model";
 import { getAgentEnabled } from "../provider";
 import { recordAiUsage } from "@/lib/ai/usage";
 import { agentProviderErrorMessage } from "../errors";
-import { runEmailTool } from "../tools";
 import { notifyUsersOfNewMessage } from "@/lib/realtime/utils";
 import { getMailboxDomainAddresses } from "@/lib/mailboxes/domain-addresses";
 
@@ -90,6 +87,9 @@ export async function processAgentDraftJob(env: CloudflareEnv, jobId: string) {
 		}
 		const [newer] = source.threadId ? await db.select({ id: messages.id }).from(messages).where(and(eq(messages.mailboxId, job.mailboxId), eq(messages.threadId, source.threadId), gt(messages.createdAt, source.createdAt), or(eq(messages.direction, "inbound"), and(eq(messages.direction, "outbound"), eq(messages.status, "sent"))))).orderBy(desc(messages.createdAt)).limit(1) : [];
 		if (newer) return void await skip("A newer message or sent reply superseded this draft");
+		// Loaded here, not at the top: every incoming message and the self-hosted server import this file, and the AI
+		// libraries take several megabytes that most installations never use.
+		const [{ generateText }, { getAgentModel }, { runEmailTool }] = await Promise.all([import("ai"), import("../model"), import("../tools")]);
 		const selection = await getAgentModel(env, settings.modelId);
 		if (!selection) throw new Error("AI provider is not configured");
 		const contextRows = source.threadId ? await db.select().from(messages).where(and(eq(messages.mailboxId, job.mailboxId), eq(messages.threadId, source.threadId), notInArray(messages.status, ["spam", "trash", "draft"]), draftsVisibleTo(reviewer.id))).orderBy(desc(messages.createdAt)).limit(20) : [source];
