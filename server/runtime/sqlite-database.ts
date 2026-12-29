@@ -27,9 +27,12 @@ function normalizeParam(value: unknown): unknown {
 	return value;
 }
 
+/** `__failure` is the last error of a `run`, which `batch` reads to stop at once instead of awaiting a promise. */
+type Connection = Database.Database & { __statements?: Map<string, Database.Statement>; __failure?: { error: unknown } };
+
 class SqlitePreparedStatement {
 	constructor(
-		private readonly db: Database.Database & { __statements?: Map<string, Database.Statement> },
+		private readonly db: Connection,
 		private readonly sql: string,
 		private readonly params: unknown[] = [],
 	) {}
@@ -59,18 +62,19 @@ class SqlitePreparedStatement {
 		return (column ? row[column] : row) as T;
 	}
 
+	/** Does all its work before it returns its promise; `batch` depends on that. */
 	async run<T = Row>() {
-		return this.runSync<T>();
-	}
-
-	/** Everything `run` does, without a promise, so `batch` can finish a transaction in one go. */
-	runSync<T = Row>() {
-		if (this.isRead()) {
-			const results = this.statement().raw(false).all(...this.params) as T[];
-			return { results, success: true as const, meta: meta() };
+		try {
+			if (this.isRead()) {
+				const results = this.statement().raw(false).all(...this.params) as T[];
+				return { results, success: true as const, meta: meta() };
+			}
+			const info = this.statement().run(...this.params);
+			return { results: [] as T[], success: true as const, meta: meta(info) };
+		} catch (error) {
+			this.db.__failure = { error };
+			throw error;
 		}
-		const info = this.statement().run(...this.params);
-		return { results: [] as T[], success: true as const, meta: meta(info) };
 	}
 
 	async all<T = Row>() {
@@ -126,8 +130,16 @@ export class SqliteDatabase {
 	 * between BEGIN and COMMIT: another request's write would join this transaction and be lost if it rolled back,
 	 * and a second batch would fail to begin.
 	 */
-	async batch<T = Row>(statements: SqlitePreparedStatement[]) {
-		return this.db.transaction(() => statements.map((statement) => statement.runSync<T>()))();
+	async batch<T = Row>(statements: Pick<SqlitePreparedStatement, "run">[]) {
+		const connection = this.db as Connection;
+		return Promise.all(this.db.transaction(() => statements.map((statement) => {
+			connection.__failure = undefined;
+			const result = statement.run<T>();
+			const failure = connection.__failure as Connection["__failure"];
+			if (!failure) return result;
+			result.catch(() => {});
+			throw failure.error;
+		}))());
 	}
 
 	async exec(sql: string) {
