@@ -91,7 +91,7 @@ Resend and Amazon SES also work, per domain ([providers](providers.md)).
 3. Make sure port 25 is open. Many clouds block it by default; Hetzner and most VPS providers do not.
 4. Create the MX, SPF and DMARC records listed on the domain page in the app.
 
-Reject rules answer the sender with error 550. Forward rules relay through your outbound SMTP.
+Reject rules and addresses that do not exist answer the sender with error 550. A domain that is still pending answers 451, so the sender tries again later. Forward rules relay through your outbound SMTP.
 
 Optional: set `SMTP_TLS_KEY` and `SMTP_TLS_CERT` (paths in the container) to enable STARTTLS. Without them, encryption in transit depends on the sender.
 

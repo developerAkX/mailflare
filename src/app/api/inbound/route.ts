@@ -3,6 +3,7 @@ import { getEnv } from "@/lib/cloudflare";
 import { intakeIncomingMail } from "@/lib/email/incoming-service";
 import { verifyInboundSignature, verifyInboundSignatureV2 } from "@/lib/email/intake-signature";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
+import { findRecipientRefusal } from "@/lib/email/recipient-check";
 import { RequestBodyTooLargeError } from "@/lib/http/errors";
 import { readRawBody } from "@/lib/http/request";
 import { readHeaderMap } from "@/lib/email/provider-trace";
@@ -68,6 +69,18 @@ export async function POST(request: Request) {
 	}
 	// A relay that sends no map (`{}` or no header) still gets the plain headers read from the message.
 	if (!headers || Object.keys(headers).length === 0) headers = readHeaderMap(raw);
+
+	// A failed lookup must not stop mail from being stored: the queue resolves the address again, with retries.
+	const refusal = await findRecipientRefusal(env, from, to, headers).catch((error) => {
+		console.error("Recipient lookup failed", error);
+		return null;
+	});
+	// A reject rule is left to the intake below, which also records the match.
+	if (refusal && !refusal.ruleId) {
+		// The relay turns an error status into a temporary failure, so the sender tries again.
+		if (refusal.temporary) return NextResponse.json({ error: refusal.reason }, { status: 503 });
+		return NextResponse.json({ action: "reject", reason: refusal.reason });
+	}
 
 	// A keep-copy forward rule and account forwarding can both ask for a forward.
 	const forwardToAll: string[] = [];

@@ -19,6 +19,10 @@ const mocks = {
 		await actions.forward("archive@elsewhere.test", marker);
 		return { action: "store", rawR2Key: "k", forwardedTo: "team@elsewhere.test" };
 	}`,
+	"@/lib/email/recipient-check": `export async function findRecipientRefusal(env, from, to) {
+		if (to === "typo@one.test") return { reason: "No mailbox here by that name" };
+		return to === "me@pending.test" ? { reason: "Not set up yet", temporary: true } : null;
+	}`,
 	"@/lib/email/intake-signature": "export async function verifyInboundSignature() { return true; } export const verifyInboundSignatureV2 = verifyInboundSignature;",
 	"@/lib/email/inbound-attachments": "export async function inboundAttachmentLimitReasonFromRaw() { return null; }",
 };
@@ -95,4 +99,14 @@ test("the relay still forwards to forwardTo from a server without forwardToAll",
 	const msg = message();
 	await relay.email(msg, env);
 	assert.deepEqual(msg.forwarded, [["copy@example.net", null]]);
+});
+
+test("/api/inbound tells the relay to bounce an unknown address and to retry a pending domain", async () => {
+	const post = (to) => POST(new Request("https://mail.example.com/api/inbound", {
+		method: "POST",
+		headers: { "X-Mailflare-From": "sender@example.org", "X-Mailflare-To": to, "X-Mailflare-Signature": "s" },
+		body: "Subject: hi\r\n\r\nbody\r\n",
+	}));
+	assert.deepEqual(await (await post("typo@one.test")).json(), { action: "reject", reason: "No mailbox here by that name" });
+	assert.equal((await post("me@pending.test")).status, 503);
 });
